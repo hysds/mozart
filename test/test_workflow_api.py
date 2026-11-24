@@ -393,3 +393,106 @@ def test_read_only_and_cancel_work_when_workflows_disabled(env):
 def test_create_run_not_503_when_enabled(env):
     r = env.c.post("/workflow/runs", json={"spec_id": "missing:1"})
     assert r.status_code == 404
+
+
+# ---- resume
+
+T0 = "2026-11-20T10:00:00.000000Z"
+RSPEC = {"schema_version": "2.0", "id": "rs", "version": "1.0.0", "on_error": "kill",
+         "inputs": {"x": {"type": "string"}}, "outputs": {},
+         "steps": {"a": {"job_type": "job-a:v1", "deps": [], "in": {}, "out": ["o"]},
+                   "s": {"job_type": "job-a:v1", "deps": ["a"], "in": {}, "out": ["o"],
+                         "scatter": {"input": "x", "threshold": 0.5}},
+                   "b": {"job_type": "job-a:v1", "deps": ["s"], "in": {}, "out": ["o"]}}}
+DEFS = {"job-a:v1": {"job_spec": {}, "hysds_io": {}, "container": {}, "queue": "q-a"}}
+
+
+def _att(job_id, status):
+    return {"attempt": 1, "job_id": job_id, "status": status, "started_at": T0, "ended_at": T0, "error": None}
+
+
+def old_run(status="failed"):
+    return {"schema_version": "2.0", "run_id": "run-old", "spec_id": "rs", "spec_version": "1.0.0",
+            "spec_sha256": "sha-1", "version": 9, "status": status, "on_error": "kill", "inputs": {"x": "v"},
+            "outputs": None, "created_at": T0, "started_at": T0, "ended_at": T0, "error_class": "worker",
+            "reason": "boom", "failed_step": "b", "cancelled_by": None, "tags": ["t1"], "job_definitions": DEFS,
+            "steps": {
+                "a": {"kind": "job", "state": "completed", "job_type": "job-a:v1", "job_id": "ja",
+                      "started_at": T0, "ended_at": T0, "attempts": [_att("ja", "completed")]},
+                "s": {"kind": "job", "state": "completed", "job_type": "job-a:v1", "job_id": None,
+                      "started_at": T0, "ended_at": T0, "attempts": [],
+                      "scatter": {"input": "x", "threshold": 0.5, "expected": 3, "n_completed": 2, "n_failed": 1,
+                                  "children": [], "phase": "children"}},
+                "b": {"kind": "job", "state": "failed", "job_type": "job-a:v1", "job_id": "jb",
+                      "started_at": T0, "ended_at": T0, "attempts": [_att("jb", "failed")],
+                      "error": "boom", "error_class": "worker"}}}
+
+
+def _resume_env(env, old=None, redis_spec=True, cached=None):
+    env.state.get_run.side_effect = lambda r, rid: old if rid == "run-old" else None
+    env.state.get_spec = umock.MagicMock(return_value=copy.deepcopy(RSPEC) if redis_spec else None)
+    env.state.settled_map = umock.MagicMock(return_value=cached or {})
+
+
+def test_resume_from_redis_results(env):
+    _resume_env(env, old_run(), cached={"a": {"state": "completed", "outputs": {"o": "A"}},
+                                         "s": {"state": "completed", "outputs": {"o": ["0", None, "2"]}}})
+    r = env.c.post("/workflow/runs/run-old/resume", json={"user": "dana"})
+    j = r.get_json()
+    assert r.status_code == 202, j
+    assert j["resumed_from"] == "run-old" and j["reused"] == ["a", "s"] and j["rerun"] == ["b"]
+    (redis, spec, run), kw = env.state.init_run.call_args
+    assert run["run_id"] == j["run_id"] != "run-old" and run["resumed_from"] == "run-old"
+    assert run["username"] == "dana" and run["tags"] == ["t1"] and run["inputs"] == {"x": "v"}
+    assert run["job_definitions"] == DEFS and run["spec_sha256"] == "sha-1" and run["status"] == "running"
+    assert run["steps"]["a"]["reused_from"] == "run-old" and run["steps"]["b"]["state"] == "waiting"
+    assert kw["settled"] == {"a": {"state": "completed", "outputs": {"o": "A"}},
+                             "s": {"state": "completed", "outputs": {"o": ["0", None, "2"]}}}
+    env.state.publish_run_event.assert_called_once_with(j["run_id"], "run_started")
+
+
+def test_resume_rebuilds_outputs_from_job_docs(env, monkeypatch):
+    old = old_run()
+    _resume_env(env, None, redis_spec=False)
+    env.es.search_hits = [{"_source": old}]
+    env.es.docs[("specs", "rs:1.0.0")] = {"spec": copy.deepcopy(RSPEC), "sha256": "sha-1"}
+    ja = {"_source": {"job": {"job_info": {"workflow_outputs": [{"name": "o", "value_s": "A"}]}}}}
+    children = [{"_source": {"workflow": {"child_index": i}, "job": {"job_info": {"workflow_outputs": [
+        {"name": "o", "value_s": "c%d" % i}]}}}} for i in (0, 2)]
+    orig = env.es.search
+
+    def search(index=None, body=None, **kw):
+        if index != "job_status-current":
+            return orig(index=index, body=body, **kw)
+        if "ids" in body["query"]:  # a search by id: the index is an alias over daily indices
+            return {"hits": {"hits": [ja] if body["query"]["ids"]["values"] == ["ja"] else []}}
+        return {"hits": {"hits": children}}
+    monkeypatch.setattr(env.es, "search", search)
+    r = env.c.post("/workflow/runs/run-old/resume")
+    assert r.status_code == 202, r.get_json()
+    _, kw = env.state.init_run.call_args
+    assert kw["settled"] == {"a": {"state": "completed", "outputs": {"o": "A"}},
+                             "s": {"state": "completed", "outputs": {"o": ["c0", None, "c2"]}}}
+
+
+def test_resume_refusals(env):
+    assert env.c.post("/workflow/runs/run-x/resume").status_code == 404
+    for status in ("running", "halting", "completed"):
+        _resume_env(env, old_run(status))
+        r = env.c.post("/workflow/runs/run-old/resume")
+        assert r.status_code == 409 and "only a failed or cancelled" in r.get_json()["message"]
+    # spec changed since the run (Redis copy expired)
+    _resume_env(env, old_run(), redis_spec=False)
+    env.es.docs[("specs", "rs:1.0.0")] = {"spec": copy.deepcopy(RSPEC), "sha256": "sha-2"}
+    r = env.c.post("/workflow/runs/run-old/resume")
+    assert r.status_code == 409 and "changed" in r.get_json()["message"]
+    # outputs of a reused step cannot be recovered (Redis results expired, job doc gone)
+    _resume_env(env, old_run())
+    r = env.c.post("/workflow/runs/run-old/resume")
+    assert r.status_code == 409 and "ja" in r.get_json()["message"]
+    env.state.init_run.assert_not_called()
+
+
+def test_resume_503_when_workflows_disabled(env):
+    env.common.app.config["WORKFLOWS_ENABLED"] = False
+    assert env.c.post("/workflow/runs/run-old/resume").status_code == 503

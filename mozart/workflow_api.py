@@ -12,6 +12,7 @@ Workflows are authored in CWL (schema 2.0, see ``hysds_commons.cwl``):
 * ``POST /workflow/runs``          start a run (the engine runs it)
 * ``GET  /workflow/runs[/<id>]``   run status (Redis while active, OpenSearch afterwards)
 * ``POST /workflow/runs/<id>/cancel``
+* ``POST /workflow/runs/<id>/resume``  a failed/cancelled run as a new run that reuses its finished steps
 
 While a run is active Redis is the source of truth (section 6.10). mozart reads OpenSearch only
 to register a spec and, once, at run start to freeze the job definitions; it then hands the run to
@@ -28,11 +29,16 @@ from datetime import datetime, timezone
 from flask import Response, request
 from flask_restx import Namespace, Resource
 
+from hysds_commons.workflow_refs import outputs_to_dict
 from hysds_commons.workflow_refs2 import resolve_run_inputs
 from hysds_commons.workflow_run2 import (
+    RESUMABLE_RUN_STATUSES,
     TERMINAL_RUN_STATUSES,
     freeze_job_definitions,
+    gather_scatter_outputs,
     new_run_doc,
+    resumed_run_doc,
+    reusable_steps,
     validate_run_doc,
 )
 from hysds_commons.workflow_spec2 import spec_doc_id, step_queue
@@ -466,6 +472,150 @@ def get_run_steps(run_id):
     return {"success": True, "message": "", "run_id": run_id, "result": steps}, 200
 
 
+class ResumeRefused(Exception):
+    """The run cannot be resumed (HTTP 409): its spec changed or a reused step's outputs cannot be recovered."""
+
+
+MAX_RESUME_SCATTER_CHILDREN = 10000
+
+
+def _resume_spec(old):
+    """The exact compiled spec the old run ran: its frozen Redis copy while that lives, else the registry
+    entry ``<spec_id>:<spec_version>`` provided its sha256 is still the run's."""
+    try:
+        spec = _state().get_spec(_redis(), old["run_id"])
+        if spec is not None:
+            return spec
+    except Exception as e:  # noqa: BLE001  (expired or Redis down: fall back to the registry)
+        app.logger.warning("redis read of the spec of run %s failed: %s", old["run_id"], e)
+    spec, sha256 = _load_spec(spec_doc_id({"id": old["spec_id"], "version": old["spec_version"]}))
+    if spec is None:
+        raise ResumeRefused(f"workflow spec {old['spec_id']}:{old['spec_version']} is no longer registered")
+    if old.get("spec_sha256") and sha256 != old["spec_sha256"]:
+        raise ResumeRefused(f"workflow spec {old['spec_id']}:{old['spec_version']} changed since run "
+                            f"{old['run_id']} (sha256 {sha256} != {old['spec_sha256']})")
+    return spec
+
+
+def _job_outputs(source, what):
+    try:
+        return outputs_to_dict((((source or {}).get("job") or {}).get("job_info") or {}).get("workflow_outputs"))
+    except Exception as e:  # noqa: BLE001
+        raise ResumeRefused(f"{what}: recorded workflow outputs are invalid ({e})")
+
+
+def _recover_outputs(old, spec, sid):
+    """The recorded outputs of reused step ``sid`` rebuilt from its job docs (the old run's Redis copy expired)."""
+    st = old["steps"][sid]
+    if st["state"] == "skipped":
+        return {}
+    es, index = _es(), app.config["JOB_STATUS_INDEX"]
+    sc = st.get("scatter")
+    if sc is not None:
+        n, n_ok = sc.get("expected") or 0, sc.get("n_completed") or 0
+        if n > MAX_RESUME_SCATTER_CHILDREN:
+            raise ResumeRefused(f"step {sid}: {n} scatter children is more than a resume reads back "
+                                f"({MAX_RESUME_SCATTER_CHILDREN})")
+        children = {}
+        if n_ok:
+            r = es.search(index=index, body={
+                "size": MAX_RESUME_SCATTER_CHILDREN, "_source": ["workflow", "job.job_info.workflow_outputs"],
+                "query": {"bool": {"filter": [{"term": {"workflow.run_id": old["run_id"]}},
+                                              {"term": {"workflow.step_id": sid}},
+                                              {"term": {"status": "job-completed"}}]}}})
+            for h in r["hits"]["hits"]:
+                idx = (h["_source"].get("workflow") or {}).get("child_index")
+                if isinstance(idx, int) and 0 <= idx < n:
+                    children[idx] = _job_outputs(h["_source"], f"step {sid}[{idx}]")
+        if len(children) != n_ok:
+            raise ResumeRefused(f"step {sid}: found {len(children)} completed child job docs, the run recorded "
+                                f"{n_ok}; cannot rebuild its outputs")
+        return gather_scatter_outputs(spec["steps"][sid].get("out") or [], n, children)
+    done = [a for a in st.get("attempts") or [] if a.get("status") == "completed"]
+    if not done:
+        raise ResumeRefused(f"step {sid}: completed but no completed attempt is recorded")
+    job_id = done[-1]["job_id"]
+    # a search, not a get: JOB_STATUS_INDEX is an alias over the daily job_status indices
+    r = es.search(index=index, body={"size": 1, "_source": ["job.job_info.workflow_outputs"],
+                                     "query": {"ids": {"values": [job_id]}}})
+    hits = ((r or {}).get("hits") or {}).get("hits") or []
+    src = hits[0]["_source"] if hits else None
+    if src is None:
+        raise ResumeRefused(f"step {sid}: job doc {job_id} not found; cannot recover its outputs")
+    return _job_outputs(src, f"step {sid} (job {job_id})")
+
+
+def _reused_results(old, spec, reused):
+    """``{step: {"state", "outputs"}}`` of the reused steps: the old run's Redis results where still present,
+    else rebuilt from the job docs."""
+    try:
+        cached = _state().settled_map(_redis(), old["run_id"])
+    except Exception as e:  # noqa: BLE001
+        app.logger.warning("redis read of the results of run %s failed: %s", old["run_id"], e)
+        cached = {}
+    out = {}
+    for sid in reused:
+        state = old["steps"][sid]["state"]
+        hit = cached.get(sid)
+        if hit is not None and hit.get("state") == state:
+            out[sid] = {"state": state, "outputs": hit.get("outputs") or {}}
+        else:
+            out[sid] = {"state": state, "outputs": _recover_outputs(old, spec, sid)}
+    return out
+
+
+def resume_run(run_id):
+    """Resume a failed or cancelled run as a NEW run (``resumed_from``): same spec, inputs and frozen job
+    definitions; completed and skipped steps are carried over with their outputs, the rest run again.
+    404 unknown run; 409 not failed/cancelled, spec changed, or outputs not recoverable; 202 started."""
+    if not app.config.get("WORKFLOWS_ENABLED", False):
+        return _fail("workflows are not enabled on this cluster", 503)
+    body = _json_body() or {}
+    user = body.get("user") or DEFAULT_USER
+    try:
+        old, _ = _read_run(run_id)
+    except Exception as e:
+        return _fail(f"Failed to get workflow run. {type(e)}:{e}", 500)
+    if old is None:
+        return _fail(f"workflow run not found: {run_id}", 404)
+    if old.get("status") not in RESUMABLE_RUN_STATUSES:
+        return _fail(f"workflow run {run_id} is {old.get('status')}; only a failed or cancelled run can be "
+                     f"resumed", 409)
+    try:
+        state = _state()
+    except ImportError as e:
+        return _fail(f"workflow engine state is not available on this mozart ({e})", 503)
+    try:
+        spec = _resume_spec(old)
+        reused = reusable_steps(spec, old)
+        settled = _reused_results(old, spec, reused)
+    except ResumeRefused as e:
+        return _fail(str(e), 409)
+    except Exception as e:
+        app.logger.error("resume of run %s failed: %s", run_id, e)
+        return _fail(f"Failed to prepare the resume of run {run_id}. {type(e)}:{e}", 500)
+
+    new_id = "run-" + uuid.uuid4().hex
+    run = resumed_run_doc(spec, old, new_id, reused)
+    run["username"] = user
+    run["tags"] = list(old.get("tags") or [])
+    run["index"] = "workflow_status-" + run["created_at"][:10].replace("-", ".")
+    problems = validate_run_doc(run)
+    if problems:
+        app.logger.error("resumed run doc invalid: %s", problems)
+        return _fail("internal error: run document is invalid", 500, errors=problems)
+    try:
+        state.init_run(_redis(), spec, run, settled=settled)
+        state.publish_run_event(new_id, "run_started")
+    except Exception as e:
+        msg = f"Failed to start the resumed workflow run. {type(e)}:{e}"
+        app.logger.error(msg)
+        return _fail(msg, 500, run_id=new_id)
+    rerun = sorted(s for s in spec["steps"] if s not in set(reused))
+    return {"success": True, "message": "", "run_id": new_id, "result": new_id, "resumed_from": run_id,
+            "reused": reused, "rerun": rerun}, 202
+
+
 def cancel_run(run_id):
     """404 unknown run; 409 already completed/failed; 200 already cancelled; else 202 after publishing
     ``cancel_requested`` (the engine cancels the run and revokes its jobs; mozart edits nothing)."""
@@ -559,5 +709,14 @@ def make_workflow_ns():
         def post(self, run_id):
             """Request cancellation (the engine cancels the run and revokes its jobs)"""
             return cancel_run(run_id)
+
+    @ns.route("/runs/<string:run_id>/resume", endpoint="workflow-run-resume")
+    class RunResume(Resource):
+        @ns.doc(responses={202: "Resumed as a new run", 404: "No such run",
+                           409: "Run not failed/cancelled, spec changed, or reused outputs not recoverable",
+                           503: "Workflows not enabled"})
+        def post(self, run_id):
+            """Resume a failed or cancelled run as a new run: completed and skipped steps are reused, the rest rerun"""
+            return resume_run(run_id)
 
     return ns
