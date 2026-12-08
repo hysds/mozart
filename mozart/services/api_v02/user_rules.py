@@ -395,7 +395,7 @@ class UserRules(Resource):
             update_doc["job_type"] = hysds_io
         if job_spec:
             update_doc["job_spec"] = job_spec
-        if priority:
+        if priority is not None:
             update_doc["priority"] = int(priority)
         if query_string:
             update_doc["query_string"] = query_string
